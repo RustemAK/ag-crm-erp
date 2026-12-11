@@ -42,6 +42,10 @@ class Settings(BaseSettings):
     TELEGRAM_WEBHOOK_SECRET: str = ""
     ONEC_SYNC_API_KEY: str = ""
 
+    AI_ENABLED: bool = True
+    LLM_MODEL: str = "openai/gpt-6-luna"
+    OPENROUTER_API_KEY: str = ""
+
     CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
 
     @property
@@ -84,6 +88,15 @@ class Settings(BaseSettings):
             errors.append("REDIS_URL cannot use memory:// fallback in production")
         if self.DATABASE_URL.startswith("sqlite"):
             errors.append("DATABASE_URL cannot use SQLite in production")
+        if self.TELEGRAM_BOT_TOKEN and not self.TELEGRAM_BOT_TOKEN.startswith("CHANGE_ME"):
+            if not self.TELEGRAM_WEBHOOK_SECRET or "CHANGE_ME" in self.TELEGRAM_WEBHOOK_SECRET:
+                errors.append(
+                    "TELEGRAM_WEBHOOK_SECRET must be configured when TELEGRAM_BOT_TOKEN is set"
+                )
+        if self.AI_ENABLED and (
+            not self.OPENROUTER_API_KEY or "CHANGE_ME" in self.OPENROUTER_API_KEY
+        ):
+            errors.append("OPENROUTER_API_KEY must be configured when AI_ENABLED=true in production")
         if errors:
             raise RuntimeError("Invalid production configuration: " + "; ".join(errors))
 

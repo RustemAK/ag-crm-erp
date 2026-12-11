@@ -174,12 +174,21 @@ async def import_counterparties_excel(
     actor: User,
     request: Request | None = None,
 ) -> ExcelImportResult:
-    wb = load_workbook(filename=BytesIO(content), read_only=True, data_only=True)
-    ws = wb.active
-    rows_iter = ws.iter_rows(values_only=True)
-    header = next(rows_iter, None)
-    if header is None:
+    try:
+        wb = load_workbook(filename=BytesIO(content), read_only=True, data_only=True)
+        try:
+            ws = wb.active
+            all_rows = list(ws.iter_rows(values_only=True))
+        finally:
+            wb.close()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Failed to parse Excel workbook",
+        ) from exc
+    if not all_rows:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty Excel file")
+    rows_iter = iter(all_rows[1:])
 
     existing_bins_res = await db.execute(
         select(Counterparty.bin_iin).where(Counterparty.deleted_at.is_(None))
@@ -381,7 +390,25 @@ async def create_deal(
     db.add(deal)
     await db.flush()
 
-    for oid in data.object_ids:
+    unique_object_ids = list(dict.fromkeys(data.object_ids))
+    if unique_object_ids:
+        found_objs = (
+            await db.execute(
+                select(TreatmentObject.id, TreatmentObject.counterparty_id).where(
+                    TreatmentObject.id.in_(unique_object_ids),
+                    TreatmentObject.deleted_at.is_(None),
+                )
+            )
+        ).all()
+        found_map = {row[0]: row[1] for row in found_objs}
+        if len(found_map) != len(unique_object_ids) or any(
+            cp_id != data.counterparty_id for cp_id in found_map.values()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="All deal objects must exist and belong to the deal counterparty",
+            )
+    for oid in unique_object_ids:
         db.add(DealObject(deal_id=deal.id, object_id=oid))
 
     db.add(

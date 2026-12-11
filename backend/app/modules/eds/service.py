@@ -10,11 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.pdf import StampSignerInfo, stamp_pdf_with_eds
 from app.core.redis import get_redis
-from app.core.security import generate_opaque_token, hash_token
+from app.core.security import generate_opaque_token, hash_password, hash_token, verify_password
 from app.core.storage import get_storage
 from app.modules.audit.service import get_client_ip, record_audit
 from app.modules.auth.deps import ensure_utc
 from app.modules.auth.models import User
+from app.modules.crm.models import Counterparty
 from app.modules.documents.models import Document, DocumentVersion, EdsSignature, SigningSession
 from app.modules.documents.service import get_document
 from app.modules.eds.clients import VerifiedCertificate, get_ncanode_client, get_sigex_client
@@ -22,15 +23,38 @@ from app.modules.eds.clients import VerifiedCertificate, get_ncanode_client, get
 BILATERAL_DOC_TYPES = {"CONTRACT", "ADDENDUM", "AVR", "WAREHOUSE_WAYBILL"}
 
 
+COUNTERPARTY_BILATERAL_TYPES = {"CONTRACT", "ADDENDUM", "AVR"}
+
+
 def _update_document_status_after_sign(doc: Document, sigs: list[EdsSignature]) -> str:
     if doc.doc_type not in BILATERAL_DOC_TYPES:
         return "SIGNED"
     signer_types = {s.signer_type for s in sigs}
+    if doc.doc_type in COUNTERPARTY_BILATERAL_TYPES:
+        if "INTERNAL_USER" in signer_types and "COUNTERPARTY" in signer_types:
+            return "SIGNED"
+        return "PARTIALLY_SIGNED"
     if "INTERNAL_USER" in signer_types and (
         "COUNTERPARTY" in signer_types or "FIELD_EMPLOYEE" in signer_types
     ):
         return "SIGNED"
     return "PARTIALLY_SIGNED"
+
+
+def _is_cert_time_valid(cert: VerifiedCertificate, now: datetime) -> bool:
+    vf = ensure_utc(cert.valid_from)
+    vt = ensure_utc(cert.valid_to)
+    if vf is not None and now < vf:
+        return False
+    if vt is not None and now > vt:
+        return False
+    return True
+
+
+def _verify_pin_code(pin_code: str, stored_hash: str) -> bool:
+    if stored_hash.startswith("$"):
+        return verify_password(pin_code, stored_hash)
+    return secrets.compare_digest(hash_token(pin_code), stored_hash)
 
 
 async def _rebuild_stamped_pdf(
@@ -160,11 +184,8 @@ async def verify_ncalayer_signature(
     actor: User,
     request: Request | None = None,
 ) -> Document:
-    res = await db.execute(
-        select(SigningSession)
-        .where(SigningSession.id == session_id)
-        .with_for_update()
-    )
+    # Step 1: Read session & document without holding DB locks during external NCANode HTTP call
+    res = await db.execute(select(SigningSession).where(SigningSession.id == session_id))
     session = res.scalar_one_or_none()
     if session is None or session.channel != "NCALAYER":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Signing session not found")
@@ -177,6 +198,23 @@ async def verify_ncalayer_signature(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Signing session expired or closed")
 
     doc = await get_document(db, session.document_id)
+    if doc.status not in {"APPROVED_FOR_SIGN", "PARTIALLY_SIGNED"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Document status {doc.status} is not ready for signing",
+        )
+    if doc.current_version_id != session.version_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Document version changed since signing session was created",
+        )
+    if doc.doc_type == "HR_ORDER":
+        perms = set(actor.get_permission_codes())
+        if "hr.orders.sign" not in perms:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Missing required permissions: hr.orders.sign",
+            )
     ver = next((v for v in doc.versions if v.id == session.version_id), None)
     if ver is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Version not found")
@@ -185,7 +223,8 @@ async def verify_ncalayer_signature(
     pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
 
     cert = await get_ncanode_client().verify_cms(cms_base64, pdf_b64)
-    if not cert.valid or cert.ocsp_status != "GOOD":
+    now = datetime.now(UTC)
+    if not cert.valid or cert.ocsp_status != "GOOD" or not _is_cert_time_valid(cert, now):
         await record_audit(
             db,
             action="EDS_VERIFICATION_FAILED",
@@ -201,10 +240,14 @@ async def verify_ncalayer_signature(
             detail=f"Certificate verification failed (OCSP: {cert.ocsp_status})",
         )
 
-    # Check BIN matches our company and optional actor IIN
-    bin_mismatch = settings.COMPANY_BIN and cert.bin and cert.bin != settings.COMPANY_BIN
-    iin_mismatch = actor.iin and cert.iin and cert.iin != actor.iin
-    if bin_mismatch or iin_mismatch or (settings.COMPANY_BIN and not cert.bin and cert.iin != actor.iin):
+    # Check BIN matches our company and optional actor IIN; fail-closed if certificate has neither
+    has_identity = bool(cert.bin or cert.iin)
+    bin_mismatch = bool(settings.COMPANY_BIN and cert.bin and cert.bin != settings.COMPANY_BIN)
+    iin_mismatch = bool(actor.iin and cert.iin and cert.iin != actor.iin)
+    no_company_or_actor_match = bool(
+        settings.COMPANY_BIN and not cert.bin and (not actor.iin or cert.iin != actor.iin)
+    )
+    if not has_identity or bin_mismatch or iin_mismatch or no_company_or_actor_match:
         await record_audit(
             db,
             action="EDS_BIN_IIN_MISMATCH",
@@ -223,6 +266,36 @@ async def verify_ncalayer_signature(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Certificate BIN/IIN does not match company or signer IIN",
+        )
+
+    # Step 2: Acquire row locks in consistent order (Document -> SigningSession) for atomic write
+    locked_doc_res = await db.execute(
+        select(Document).where(Document.id == doc.id).with_for_update()
+    )
+    doc = locked_doc_res.scalar_one()
+    locked_sess_res = await db.execute(
+        select(SigningSession).where(SigningSession.id == session_id).with_for_update()
+    )
+    session = locked_sess_res.scalar_one()
+    if session.status != "PENDING":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Signing session already processed")
+    if doc.current_version_id != session.version_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Document version changed during signing",
+        )
+    dup_sig = (
+        await db.execute(
+            select(EdsSignature.id).where(
+                EdsSignature.version_id == ver.id,
+                EdsSignature.signer_type == session.signer_type,
+            )
+        )
+    ).scalar_one_or_none()
+    if dup_sig is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Document version is already signed by this signer type",
         )
 
     await _persist_verified_signature(
@@ -270,6 +343,17 @@ async def create_external_sign_link(
     if doc.current_version_id is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No document version")
 
+    if signer_type == "COUNTERPARTY" and doc.counterparty_id is not None:
+        cp_res = await db.execute(
+            select(Counterparty.bin_iin).where(Counterparty.id == doc.counterparty_id)
+        )
+        cp_bin = cp_res.scalar_one_or_none()
+        if cp_bin and cp_bin != expected_bin_iin:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="expected_bin_iin must match the document counterparty BIN/IIN",
+            )
+
     raw_token = generate_opaque_token(32)
     hours = ttl_hours or settings.EXTERNAL_SIGN_LINK_TTL_HOURS
     session = SigningSession(
@@ -280,7 +364,7 @@ async def create_external_sign_link(
         signer_name_hint=signer_name_hint,
         channel="EGOV_MOBILE_QR",
         token_hash=hash_token(raw_token),
-        pin_code_hash=hash_token(pin_code) if pin_code else None,
+        pin_code_hash=hash_password(pin_code) if pin_code else None,
         status="PENDING",
         expires_at=datetime.now(UTC) + timedelta(hours=hours),
         created_by=actor.id,
@@ -298,7 +382,6 @@ async def create_external_sign_link(
     )
     await db.commit()
     await db.refresh(session)
-    sign_url = f"{settings.PUBLIC_BASE_URL.rstrip('/')}/sign/{raw_token}"
     return session, raw_token
 
 
@@ -348,7 +431,7 @@ async def _prepare_unlocked_public_payload(
 async def get_public_sign_payload(
     db: AsyncSession, *, token: str
 ) -> tuple[SigningSession, Document, str | None, bool]:
-    session = await _get_public_session(db, token)
+    session = await _get_public_session(db, token, for_update=True)
     doc = await get_document(db, session.document_id)
     if session.pin_code_hash:
         return session, doc, None, True
@@ -366,7 +449,7 @@ async def unlock_public_sign_payload(
     if session.pin_code_hash:
         redis = await get_redis()
         fail_key = f"sign:pin_fail:{session.id}"
-        if not secrets.compare_digest(hash_token(pin_code), session.pin_code_hash):
+        if not _verify_pin_code(pin_code, session.pin_code_hash):
             fails = await redis.incr(fail_key)
             await redis.expire(fail_key, 3600)
             if fails >= 5:
@@ -398,7 +481,8 @@ async def unlock_public_sign_payload(
 async def check_public_sign_status(
     db: AsyncSession, *, token: str, request: Request | None = None
 ) -> tuple[SigningSession, Document, str | None]:
-    session = await _get_public_session(db, token, for_update=True)
+    # Read without holding locks during external SIGEX / NCANode HTTP calls
+    session = await _get_public_session(db, token, for_update=False)
     doc = await get_document(db, session.document_id)
 
     if session.status == "SIGNED":
@@ -420,7 +504,8 @@ async def check_public_sign_status(
     source_b64 = base64.b64encode(source_bytes).decode("ascii")
     cert = await get_ncanode_client().verify_cms(sigex_status.cms_base64, source_b64)
 
-    if not cert.valid or cert.ocsp_status != "GOOD":
+    now = datetime.now(UTC)
+    if not cert.valid or cert.ocsp_status != "GOOD" or not _is_cert_time_valid(cert, now):
         session.status = "REJECTED"
         await record_audit(
             db,
@@ -448,6 +533,14 @@ async def check_public_sign_status(
         )
         await db.commit()
         return session, doc, f"Document must be signed with BIN/IIN {expected}"
+
+    # Lock Document -> SigningSession before persisting verified external signature
+    doc = (
+        await db.execute(select(Document).where(Document.id == doc.id).with_for_update())
+    ).scalar_one()
+    session = await _get_public_session(db, token, for_update=True)
+    if session.status == "SIGNED":
+        return session, doc, None
 
     await _persist_verified_signature(
         db,
@@ -481,7 +574,7 @@ async def verify_document_by_hash(
         select(Document).where(Document.verify_hash == verify_hash, Document.deleted_at.is_(None))
     )
     doc = res.scalar_one_or_none()
-    if doc is None:
+    if doc is None or doc.status not in {"PARTIALLY_SIGNED", "SIGNED", "EXPIRED"}:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
     ver = next((v for v in doc.versions if v.id == doc.current_version_id), None)
     if ver is None:

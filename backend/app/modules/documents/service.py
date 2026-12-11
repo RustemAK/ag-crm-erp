@@ -137,7 +137,10 @@ async def preview_template_pdf(
     }
     if data.counterparty_id:
         cp_res = await db.execute(
-            select(Counterparty).where(Counterparty.id == data.counterparty_id)
+            select(Counterparty).where(
+                Counterparty.id == data.counterparty_id,
+                Counterparty.deleted_at.is_(None),
+            )
         )
         cp = cp_res.scalar_one_or_none()
         if cp:
@@ -229,7 +232,10 @@ async def create_document_from_template(
     cp_ctx: dict[str, Any] = {}
     if data.counterparty_id:
         cp_res = await db.execute(
-            select(Counterparty).where(Counterparty.id == data.counterparty_id)
+            select(Counterparty).where(
+                Counterparty.id == data.counterparty_id,
+                Counterparty.deleted_at.is_(None),
+            )
         )
         cp = cp_res.scalar_one_or_none()
         if cp:
@@ -390,10 +396,10 @@ async def add_document_version(
     request: Request | None = None,
 ) -> Document:
     doc = await get_document(db, doc_id)
-    if doc.status in {"PARTIALLY_SIGNED", "SIGNED"}:
+    if doc.status not in {"DRAFT", "CHANGES_REQUESTED"}:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot add a new version to an already signed document",
+            detail=f"Cannot add a new version to document in status {doc.status}",
         )
 
     max_ver = max((v.version_number for v in doc.versions), default=0)
@@ -452,6 +458,20 @@ async def submit_for_approval(
         ApprovalStepInput(step_order=1, approver_role_code="ACCOUNTANT_LAWYER"),
         ApprovalStepInput(step_order=2, approver_role_code="DIRECTOR"),
     ]
+    actor_roles = set(actor.get_role_codes())
+    if steps and "ADMIN" not in actor_roles and doc.doc_type in {"CONTRACT", "ADDENDUM", "AVR", "HR_ORDER"}:
+        role_codes_in_route = {s.approver_role_code for s in route if s.approver_role_code}
+        if "DIRECTOR" not in role_codes_in_route:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Approval route for this document type must include DIRECTOR step",
+            )
+
+    # Cancel any stale PENDING approval steps from previous submissions
+    for old_step in doc.approval_steps:
+        if old_step.status == "PENDING":
+            old_step.status = "CANCELLED"
+
     for s in sorted(route, key=lambda x: x.step_order):
         db.add(
             ApprovalStep(

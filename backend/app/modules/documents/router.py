@@ -14,7 +14,7 @@ from app.core.uploads import (
     validate_document_upload,
     validate_docx_upload,
 )
-from app.modules.auth.deps import require_permissions
+from app.modules.auth.deps import require_any_permission, require_permissions
 from app.modules.auth.models import User
 from app.modules.documents.schemas import (
     ApprovalActionRequest,
@@ -95,7 +95,7 @@ async def update_template_endpoint(
 async def preview_template_endpoint(
     body: TemplatePreviewRequest,
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(require_permissions("documents.templates.read")),
+    _: User = Depends(require_permissions("documents.templates.write")),
 ) -> Response:
     pdf_bytes = await preview_template_pdf(db, data=body)
     return Response(content=pdf_bytes, media_type="application/pdf")
@@ -195,19 +195,31 @@ async def get_document_endpoint(
     return DocumentOut.model_validate(doc)
 
 
+ARCHIVED_DOC_STATUSES = {"SIGNED", "PARTIALLY_SIGNED", "EXPIRED"}
+
+
 @router.get("/documents/{doc_id}/download")
 async def download_document_endpoint(
     doc_id: UUID,
     stamped: bool = Query(default=True),
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(require_permissions("archive.read")),
+    actor: User = Depends(require_any_permission("documents.read", "archive.read")),
 ) -> Response:
     doc = await get_document(db, doc_id)
+    perms = set(actor.get_permission_codes())
+    if "documents.read" not in perms and doc.status not in ARCHIVED_DOC_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing required permissions: documents.read",
+        )
     ver = next((v for v in doc.versions if v.id == doc.current_version_id), None)
     if ver is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No version found")
     key = ver.stamped_s3_key if (stamped and ver.stamped_s3_key) else ver.source_s3_key
-    data = await get_storage().get_bytes(key)
+    try:
+        data = await get_storage().get_bytes(key)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document file not found") from exc
     ext = "pdf" if ver.mime_type == "application/pdf" else ("png" if ver.mime_type == "image/png" else "jpg")
     disposition = "inline" if ver.mime_type == "application/pdf" else "attachment"
     encoded_name = quote(f"{doc.doc_number}.{ext}")
@@ -296,12 +308,19 @@ async def search_archive_endpoint(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(require_permissions("archive.read")),
+    actor: User = Depends(require_permissions("archive.read")),
 ) -> dict:
+    perms = set(actor.get_permission_codes())
+    effective_status = status_filter
+    if "documents.read" not in perms:
+        if effective_status and effective_status not in ARCHIVED_DOC_STATUSES:
+            return {"items": [], "total": 0, "limit": limit, "offset": offset}
+        if not effective_status:
+            effective_status = "SIGNED"
     items, total = await list_documents(
         db,
         doc_type=doc_type,
-        status_filter=status_filter,
+        status_filter=effective_status,
         counterparty_id=counterparty_id,
         q=q,
         expiring_in_days=expiring_in_days,

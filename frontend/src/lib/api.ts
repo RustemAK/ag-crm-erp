@@ -4,8 +4,12 @@ let accessTokenMemory: string | null = null;
 let refreshInFlight: Promise<boolean> | null = null;
 let unauthorizedHandler: (() => void) | null = null;
 let redirectingToLogin = false;
+let sessionEpoch = 0;
 
 export function setAccessToken(token: string | null) {
+  if (!token) {
+    sessionEpoch += 1;
+  }
   accessTokenMemory = token;
   if (token) {
     redirectingToLogin = false;
@@ -20,17 +24,24 @@ export function setUnauthorizedHandler(handler: (() => void) | null) {
   unauthorizedHandler = handler;
 }
 
-function redirectToLoginAndSuspend(): Promise<never> {
+export function isPublicRoute(pathname: string): boolean {
+  return (
+    pathname.startsWith("/login") ||
+    pathname.startsWith("/sign/") ||
+    pathname.startsWith("/verify/")
+  );
+}
+
+function handleUnauthorized(): never {
   setAccessToken(null);
   unauthorizedHandler?.();
-  if (typeof window !== "undefined" && !window.location.pathname.startsWith("/login")) {
+  if (typeof window !== "undefined" && !isPublicRoute(window.location.pathname)) {
     if (!redirectingToLogin) {
       redirectingToLogin = true;
       window.location.replace("/login");
     }
-    return new Promise<never>(() => {});
   }
-  return Promise.reject(new ApiError(401, "Требуется авторизация"));
+  throw new ApiError(401, "Требуется авторизация");
 }
 
 function isAuthLifecyclePath(path: string): boolean {
@@ -45,17 +56,18 @@ export class ApiError extends Error {
   }
 }
 
-export async function apiFetch<T>(
+async function fetchWithAuth(
   path: string,
   options: RequestInit = {},
   retryOnUnauthorized = true
-): Promise<T> {
+): Promise<Response> {
   const headers = new Headers(options.headers || {});
   if (!headers.has("Content-Type") && options.body && !(options.body instanceof FormData)) {
     headers.set("Content-Type", "application/json");
   }
-  if (accessTokenMemory) {
-    headers.set("Authorization", `Bearer ${accessTokenMemory}`);
+  const tokenBeforeRequest = accessTokenMemory;
+  if (tokenBeforeRequest) {
+    headers.set("Authorization", `Bearer ${tokenBeforeRequest}`);
   }
 
   const res = await fetch(`${API_BASE}${path}`, {
@@ -65,14 +77,17 @@ export async function apiFetch<T>(
   });
 
   if (res.status === 401 && retryOnUnauthorized && !isAuthLifecyclePath(path)) {
+    if (accessTokenMemory && accessTokenMemory !== tokenBeforeRequest) {
+      return fetchWithAuth(path, options, false);
+    }
     const refreshed = await tryRefreshToken();
     if (refreshed) {
-      return apiFetch<T>(path, options, false);
+      return fetchWithAuth(path, options, false);
     }
   }
 
   if (res.status === 401 && !isAuthLifecyclePath(path)) {
-    return await redirectToLoginAndSuspend();
+    handleUnauthorized();
   }
 
   if (!res.ok) {
@@ -88,6 +103,15 @@ export async function apiFetch<T>(
     throw new ApiError(res.status, message);
   }
 
+  return res;
+}
+
+export async function apiFetch<T>(
+  path: string,
+  options: RequestInit = {},
+  retryOnUnauthorized = true
+): Promise<T> {
+  const res = await fetchWithAuth(path, options, retryOnUnauthorized);
   if (res.status === 204) {
     return undefined as T;
   }
@@ -99,39 +123,7 @@ export async function apiFetchBlob(
   options: RequestInit = {},
   retryOnUnauthorized = true
 ): Promise<Blob> {
-  const headers = new Headers(options.headers || {});
-  if (!headers.has("Content-Type") && options.body && !(options.body instanceof FormData)) {
-    headers.set("Content-Type", "application/json");
-  }
-  if (accessTokenMemory) {
-    headers.set("Authorization", `Bearer ${accessTokenMemory}`);
-  }
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-    credentials: "include",
-  });
-  if (res.status === 401 && retryOnUnauthorized && !isAuthLifecyclePath(path)) {
-    const refreshed = await tryRefreshToken();
-    if (refreshed) {
-      return apiFetchBlob(path, options, false);
-    }
-  }
-  if (res.status === 401 && !isAuthLifecyclePath(path)) {
-    return await redirectToLoginAndSuspend();
-  }
-  if (!res.ok) {
-    let message = `HTTP ${res.status}`;
-    try {
-      const data = await res.json();
-      if (data?.detail) {
-        message = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
-      }
-    } catch {
-      // ignore non-json body
-    }
-    throw new ApiError(res.status, message);
-  }
+  const res = await fetchWithAuth(path, options, retryOnUnauthorized);
   return await res.blob();
 }
 
@@ -139,6 +131,7 @@ export async function tryRefreshToken(): Promise<boolean> {
   if (refreshInFlight) {
     return refreshInFlight;
   }
+  const epochAtStart = sessionEpoch;
   refreshInFlight = (async () => {
     try {
       const res = await fetch(`${API_BASE}/auth/refresh`, {
@@ -146,14 +139,24 @@ export async function tryRefreshToken(): Promise<boolean> {
         credentials: "include",
       });
       if (!res.ok) {
-        setAccessToken(null);
+        if (sessionEpoch === epochAtStart) {
+          setAccessToken(null);
+        }
         return false;
       }
       const data = await res.json();
+      if (typeof data?.access_token !== "string" || !data.access_token) {
+        return false;
+      }
+      if (sessionEpoch !== epochAtStart) {
+        return false;
+      }
       setAccessToken(data.access_token);
       return true;
     } catch {
-      setAccessToken(null);
+      if (sessionEpoch === epochAtStart) {
+        setAccessToken(null);
+      }
       return false;
     } finally {
       refreshInFlight = null;

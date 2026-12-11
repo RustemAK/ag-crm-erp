@@ -110,9 +110,9 @@ async def public_sign_info_endpoint(
             pin_required=True,
             document_id=doc.id,
             doc_number=doc.doc_number,
-            title=doc.title,
+            title="Документ защищён PIN-кодом",
             status=doc.status,
-            signer_name_hint=session.signer_name_hint,
+            signer_name_hint=None,
             expires_at=session.expires_at,
         )
     return PublicSignInfoResponse(
@@ -166,7 +166,7 @@ async def public_sign_status_endpoint(
         session_status=session.status,
         document_status=doc.status,
         signed=session.status == "SIGNED",
-        verify_hash=doc.verify_hash,
+        verify_hash=doc.verify_hash if session.status == "SIGNED" else None,
         error=error,
     )
 
@@ -196,5 +196,6 @@ async def public_verify_endpoint(
                 signed_at=s.signed_at,
             )
             for s in doc.signatures
+            if s.version_id == ver.id
         ],
     )

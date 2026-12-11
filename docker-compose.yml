@@ -16,8 +16,10 @@ services:
       - ./infra/certbot/conf:/etc/letsencrypt:ro
       - ./infra/certbot/www:/var/www/certbot:ro
     depends_on:
-      - frontend
-      - backend
+      frontend:
+        condition: service_started
+      backend:
+        condition: service_healthy
     networks:
       - crm_net
 
@@ -28,9 +30,26 @@ services:
     restart: unless-stopped
     environment:
       NODE_ENV: production
-      NEXT_PUBLIC_API_URL: ${PUBLIC_BASE_URL}/api/v1
       INTERNAL_BACKEND_URL: http://backend:8000
     mem_limit: 768m
+    networks:
+      - crm_net
+
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: "no"
+    env_file: .env
+    environment:
+      RUN_MIGRATIONS: "true"
+      RUN_SEED: "true"
+    command: ["sh", "-c", "echo Migrations and seed complete"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     networks:
       - crm_net
 
@@ -41,10 +60,17 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      RUN_MIGRATIONS: "true"
-      RUN_SEED: "true"
+      RUN_MIGRATIONS: "false"
+      RUN_SEED: "false"
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/v1/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -68,6 +94,8 @@ services:
       RUN_SEED: "false"
     command: taskiq worker app.worker_runner:broker
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -91,6 +119,8 @@ services:
       RUN_SEED: "false"
     command: taskiq scheduler app.worker_runner:scheduler
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -124,8 +154,10 @@ services:
     command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD}
     volumes:
       - redis_data:/data
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5

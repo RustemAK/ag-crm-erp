@@ -67,8 +67,22 @@ class HttpNCANodeClient:
                 detail=f"NCANode service unavailable or rejected request: {exc}",
             ) from exc
 
-        signers = payload.get("signers") or [{}]
-        first = signers[0]
+        signers = payload.get("signers")
+        if not isinstance(signers, list) or not signers:
+            return VerifiedCertificate(
+                valid=False,
+                subject_cn="Unknown",
+                iin=None,
+                bin=None,
+                serial_number="UNKNOWN",
+                issuer="",
+                valid_from=None,
+                valid_to=None,
+                ocsp_status="UNKNOWN",
+                tsp_timestamp=None,
+                raw_response=payload,
+            )
+        first = signers[0] or {}
         cert = first.get("certificate") or first
         subject = cert.get("subject") or {}
         ocsp = first.get("ocsp") or {}
@@ -82,7 +96,7 @@ class HttpNCANodeClient:
             issuer=str(cert.get("issuer") or ""),
             valid_from=_parse_dt(cert.get("validFrom")),
             valid_to=_parse_dt(cert.get("validTo")),
-            ocsp_status=str(ocsp.get("status") or ("GOOD" if payload.get("valid") else "UNKNOWN")),
+            ocsp_status=str(ocsp.get("status") or "UNKNOWN"),
             tsp_timestamp=_parse_dt(tsp.get("genTime")) or datetime.now(UTC),
             raw_response=payload,
         )

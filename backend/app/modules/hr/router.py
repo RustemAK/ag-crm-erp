@@ -1,15 +1,17 @@
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.modules.audit.service import record_audit
 from app.modules.auth.deps import require_permissions
-from app.modules.auth.models import User
+from app.modules.auth.models import User, UserSession
+from app.modules.documents.models import Document
 from app.modules.hr.models import (
     Brigade,
     BrigadeMember,
@@ -163,8 +165,9 @@ async def create_employee(
 async def update_employee(
     emp_id: UUID,
     body: EmployeeUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(require_permissions("hr.write")),
+    actor: User = Depends(require_permissions("hr.write")),
 ) -> EmployeeOut:
     emp = (
         await db.execute(
@@ -173,8 +176,35 @@ async def update_employee(
     ).scalar_one_or_none()
     if emp is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found")
-    for k, v in body.model_dump(exclude_unset=True).items():
+    updates = body.model_dump(exclude_unset=True)
+    for k, v in updates.items():
         setattr(emp, k, v)
+    if emp.status == "DISMISSED" and emp.user_id is not None:
+        linked_user = (
+            await db.execute(select(User).where(User.id == emp.user_id))
+        ).scalar_one_or_none()
+        if linked_user is not None and linked_user.is_active:
+            linked_user.is_active = False
+            now = datetime.now(UTC)
+            sessions = (
+                await db.execute(
+                    select(UserSession).where(
+                        UserSession.user_id == linked_user.id,
+                        UserSession.revoked_at.is_(None),
+                    )
+                )
+            ).scalars().all()
+            for sess in sessions:
+                sess.revoked_at = now
+    await record_audit(
+        db,
+        action="HR_EMPLOYEE_UPDATE",
+        entity_type="employee",
+        entity_id=emp.id,
+        user_id=actor.id,
+        request=request,
+        details={"status": emp.status, "fields": sorted(updates.keys())},
+    )
     await db.commit()
     await db.refresh(emp)
     return EmployeeOut.model_validate(emp)
@@ -321,15 +351,37 @@ async def create_leave(
 async def attach_leave_order(
     leave_id: UUID,
     order_doc_id: UUID,
+    request: Request,
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(require_permissions("hr.orders.sign")),
+    actor: User = Depends(require_permissions("hr.orders.sign")),
 ) -> LeaveOut:
     leave = (
         await db.execute(select(EmployeeLeave).where(EmployeeLeave.id == leave_id))
     ).scalar_one_or_none()
     if leave is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Leave not found")
+    doc = (
+        await db.execute(
+            select(Document).where(Document.id == order_doc_id, Document.deleted_at.is_(None))
+        )
+    ).scalar_one_or_none()
+    if doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order document not found")
+    if doc.doc_type != "HR_ORDER":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Attached document must have doc_type HR_ORDER",
+        )
     leave.order_doc_id = order_doc_id
+    await record_audit(
+        db,
+        action="HR_LEAVE_ORDER_ATTACHED",
+        entity_type="employee_leave",
+        entity_id=leave.id,
+        user_id=actor.id,
+        request=request,
+        details={"order_doc_id": str(order_doc_id)},
+    )
     await db.commit()
     await db.refresh(leave)
     return LeaveOut.model_validate(leave)

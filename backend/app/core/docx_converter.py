@@ -209,15 +209,27 @@ def _convert_table(tbl_el: ET.Element) -> str:
     return "\n".join(rows_html)
 
 
+MAX_DOCX_XML_BYTES = 10 * 1024 * 1024  # 10 MB uncompressed XML guard against zip-bombs
+
+
 def docx_bytes_to_html_template(docx_bytes: bytes, *, fallback_title: str = "Документ") -> str:
     """Convert a .docx file to a clean HTML template compatible with PDF rendering & WYSIWYG."""
     try:
         with zipfile.ZipFile(BytesIO(docx_bytes)) as zf:
             if "word/document.xml" not in zf.namelist():
                 raise ValueError("Файл не содержит word/document.xml (некорректный .docx)")
-            xml_data = zf.read("word/document.xml")
+            info = zf.getinfo("word/document.xml")
+            if info.file_size > MAX_DOCX_XML_BYTES:
+                raise ValueError("Распакованный XML документа .docx превышает допустимый лимит 10 МБ")
+            with zf.open(info, "r") as stream:
+                xml_data = stream.read(MAX_DOCX_XML_BYTES + 1)
+            if len(xml_data) > MAX_DOCX_XML_BYTES:
+                raise ValueError("Распакованный XML документа .docx превышает допустимый лимит 10 МБ")
     except zipfile.BadZipFile as exc:
         raise ValueError("Загруженный файл не является корректным документом .docx") from exc
+
+    if b"<!DOCTYPE" in xml_data[:4096].upper() or b"<!ENTITY" in xml_data[:4096].upper():
+        raise ValueError("Запрещённые XML-конструкции (DTD/ENTITY) в .docx")
 
     try:
         root = ET.fromstring(xml_data)

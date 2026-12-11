@@ -111,11 +111,11 @@ export default function InvoicesPage() {
       ]);
       setInvoices(invs);
       setCounterparties(cps.items);
-      if (!cpId && cps.items.length > 0) setCpId(cps.items[0].id);
+      if (cps.items.length > 0) setCpId((prev) => prev || cps.items[0].id);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Ошибка загрузки счетов");
     }
-  }, [cpId]);
+  }, []);
 
   useEffect(() => {
     load();

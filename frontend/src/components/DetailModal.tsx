@@ -45,6 +45,9 @@ export function DetailModal({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         className={`w-full ${SIZE_CLASSES[size]} max-h-[90vh] bg-white rounded-2xl shadow-2xl border border-slate-200 flex flex-col overflow-hidden`}
         onClick={(e) => e.stopPropagation()}
       >

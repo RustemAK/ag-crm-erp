@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
@@ -127,11 +127,6 @@ async def get_invoice(
     inv = res.scalar_one_or_none()
     if inv is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invoice not found")
-    if inv.payment_status == "CANCELLED":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot record payment for a CANCELLED invoice",
-        )
     return InvoiceOut.model_validate(inv)
 
 
@@ -143,7 +138,9 @@ async def add_payment(
     db: AsyncSession = Depends(get_db),
     actor: User = Depends(require_permissions("billing.write")),
 ) -> InvoiceOut:
-    res = await db.execute(select(Invoice).where(Invoice.id == invoice_id))
+    res = await db.execute(
+        select(Invoice).where(Invoice.id == invoice_id).with_for_update()
+    )
     inv = res.scalar_one_or_none()
     if inv is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invoice not found")
@@ -152,13 +149,18 @@ async def add_payment(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot record payment for a CANCELLED invoice",
         )
+    if inv.payment_status == "PAID":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invoice is already PAID",
+        )
 
     pay = Payment(
         invoice_id=inv.id,
         payment_date=body.payment_date,
         amount_kzt=body.amount_kzt,
         reference_number=body.reference_number,
-        source=body.source,
+        source="MANUAL",
     )
     db.add(pay)
     await db.flush()

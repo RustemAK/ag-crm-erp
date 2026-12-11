@@ -59,11 +59,11 @@ export default function SchedulesPage() {
       setRows(scheds);
       setObjects(objs);
       setBrigades(brigs);
-      if (!objectId && objs.length > 0) setObjectId(objs[0].id);
+      if (objs.length > 0) setObjectId((prev) => prev || objs[0].id);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Ошибка загрузки графика");
     }
-  }, [objectId]);
+  }, []);
 
   function openSchedule(r: ScheduleItem) {
     setSelected(r);

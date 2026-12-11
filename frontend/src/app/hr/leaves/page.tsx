@@ -41,11 +41,11 @@ export default function HrLeavesPage() {
       ]);
       setLeaves(lv);
       setEmployees(emps);
-      if (!empId && emps.length > 0) setEmpId(emps[0].id);
+      if (emps.length > 0) setEmpId((prev) => prev || emps[0].id);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Ошибка загрузки отпусков");
     }
-  }, [empId]);
+  }, []);
 
   useEffect(() => {
     load();

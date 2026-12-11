@@ -42,11 +42,52 @@ export function extractBodyHtml(fullHtml: string): string {
     .trim();
 }
 
+export function sanitizeTemplateHtml(html: string): string {
+  if (typeof window === "undefined" || typeof DOMParser === "undefined") {
+    return html;
+  }
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(html, "text/html");
+  const forbiddenTags = [
+    "script",
+    "iframe",
+    "object",
+    "embed",
+    "applet",
+    "link",
+    "meta",
+    "base",
+    "form",
+    "svg",
+    "math",
+  ];
+  for (const tag of forbiddenTags) {
+    doc.body.querySelectorAll(tag).forEach((el) => el.remove());
+  }
+  doc.body.querySelectorAll("*").forEach((el) => {
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      const val = attr.value.trim().toLowerCase().replace(/[\s\u0000-\u001f]+/g, "");
+      if (name.startsWith("on") || name === "srcdoc") {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (
+        (name === "href" || name === "src" || name === "action" || name === "formaction" || name === "xlink:href") &&
+        (val.startsWith("javascript:") || val.startsWith("vbscript:") || val.startsWith("data:text/html"))
+      ) {
+        el.removeAttribute(attr.name);
+      }
+    }
+  });
+  return doc.body.innerHTML;
+}
+
 export function mergeBodyIntoFullHtml(fullHtml: string, bodyHtml: string): string {
   if (/<body[^>]*>[\s\S]*<\/body>/i.test(fullHtml)) {
     return fullHtml.replace(
       /(<body[^>]*>)[\s\S]*?(<\/body>)/i,
-      `$1\n${bodyHtml}\n$2`
+      (_match, open: string, close: string) => `${open}\n${bodyHtml}\n${close}`
     );
   }
   return `${DEFAULT_HTML_WRAPPER_START}${bodyHtml}${DEFAULT_HTML_WRAPPER_END}`;
@@ -95,18 +136,16 @@ export function RichTemplateEditor({
   const [mode, setMode] = useState<"visual" | "html">("visual");
   const editorRef = useRef<HTMLDivElement | null>(null);
   const codeRef = useRef<HTMLTextAreaElement | null>(null);
-  const syncTriggerRef = useRef(0);
 
-  // Sync HTML into contentEditable only on template open, docx import, or tab switch
+  // Sync sanitized HTML into contentEditable only on template open, docx import, or tab switch
   useEffect(() => {
     if (mode !== "visual" || !editorRef.current) return;
-    editorRef.current.innerHTML = extractBodyHtml(value);
+    editorRef.current.innerHTML = sanitizeTemplateHtml(extractBodyHtml(value));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [externalVersion, mode]);
 
   function handleVisualInput() {
     if (!editorRef.current) return;
-    syncTriggerRef.current += 1;
     onChange(mergeBodyIntoFullHtml(value, editorRef.current.innerHTML));
   }
 

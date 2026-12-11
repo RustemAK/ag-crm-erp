@@ -79,6 +79,8 @@ async def get_executive_dashboard(
             .select_from(Document)
             .where(
                 Document.deleted_at.is_(None),
+                Document.doc_type == "CONTRACT",
+                Document.status.notin_(["DRAFT", "CANCELLED", "EXPIRED", "REJECTED"]),
                 Document.valid_until.is_not(None),
                 Document.valid_until >= today,
                 Document.valid_until <= today + timedelta(days=30),
@@ -92,6 +94,8 @@ async def get_executive_dashboard(
             .select_from(Document)
             .where(
                 Document.deleted_at.is_(None),
+                Document.doc_type == "CONTRACT",
+                Document.status.notin_(["DRAFT", "CANCELLED", "EXPIRED", "REJECTED"]),
                 Document.valid_until.is_not(None),
                 Document.valid_until >= today,
                 Document.valid_until <= today + timedelta(days=14),

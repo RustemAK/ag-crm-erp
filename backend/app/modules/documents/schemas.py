@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 DocType = Literal[
     "CONTRACT",
@@ -107,6 +107,12 @@ class ApprovalStepInput(BaseModel):
     step_order: int = Field(ge=1)
     approver_role_code: str | None = None
     approver_user_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def _require_approver_target(self) -> "ApprovalStepInput":
+        if not self.approver_role_code and not self.approver_user_id:
+            raise ValueError("Each approval step must specify approver_role_code or approver_user_id")
+        return self
 
 
 class SubmitApprovalRequest(BaseModel):

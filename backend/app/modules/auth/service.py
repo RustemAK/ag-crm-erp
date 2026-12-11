@@ -180,7 +180,7 @@ async def refresh_user_session(
 
     token_digest = hash_token(raw_refresh_token)
     res = await db.execute(
-        select(UserSession).where(UserSession.refresh_token_hash == token_digest)
+        select(UserSession).where(UserSession.refresh_token_hash == token_digest).with_for_update()
     )
     session = res.scalar_one_or_none()
     now = datetime.now(UTC)
@@ -257,7 +257,7 @@ async def logout_user_session(
         return
     token_digest = hash_token(raw_refresh_token)
     res = await db.execute(
-        select(UserSession).where(UserSession.refresh_token_hash == token_digest)
+        select(UserSession).where(UserSession.refresh_token_hash == token_digest).with_for_update()
     )
     session = res.scalar_one_or_none()
     if session is not None and session.revoked_at is None:
@@ -346,6 +346,11 @@ async def create_user(
                 detail="User with this IIN already exists",
             )
 
+    if "ADMIN" in data.role_codes and "ADMIN" not in actor.get_role_codes():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only ADMIN can assign ADMIN role",
+        )
     roles = await _resolve_roles(db, data.role_codes)
 
     user = User(
@@ -428,6 +433,13 @@ async def update_user(
         changes["password_changed"] = True
 
     if data.role_codes is not None:
+        actor_roles = set(actor.get_role_codes())
+        target_roles = set(user.get_role_codes())
+        if ("ADMIN" in data.role_codes or "ADMIN" in target_roles) and "ADMIN" not in actor_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only ADMIN can assign or modify ADMIN role",
+            )
         if user.id == actor.id and "ADMIN" not in data.role_codes:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

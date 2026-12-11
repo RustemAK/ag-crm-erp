@@ -13,6 +13,7 @@ import {
   Upload,
 } from "lucide-react";
 import { DetailModal } from "./DetailModal";
+import { signWithNcaLayer } from "@/lib/ncalayer";
 import { apiFetch, apiFetchBlob, ApiError } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
 import { APPROVAL_STATUS_LABELS, ROLE_LABELS, labelOf } from "@/lib/labels";
@@ -92,39 +93,6 @@ interface CounterpartyBrief {
   id: string;
   name: string;
   bin_iin: string;
-}
-
-async function signWithNcaLayer(base64Data: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket("wss://127.0.0.1:13579/");
-    ws.onopen = () => {
-      ws.send(
-        JSON.stringify({
-          module: "kz.gov.pki.knca.commonUtils",
-          method: "createCMSSignatureFromBase64",
-          args: ["PKCS12", "SIGNATURE", base64Data, true],
-        })
-      );
-    };
-    ws.onmessage = (event) => {
-      try {
-        const res = JSON.parse(event.data);
-        if (res.code === "200" && res.responseObject) {
-          ws.close();
-          resolve(res.responseObject);
-        } else if (res.code && res.code !== "200") {
-          ws.close();
-          reject(new Error(res.message || `NCALayer error ${res.code}`));
-        }
-      } catch (e) {
-        ws.close();
-        reject(e);
-      }
-    };
-    ws.onerror = () => {
-      reject(new Error("Не удалось подключиться к локальному NCALayer (127.0.0.1:13579)"));
-    };
-  });
 }
 
 export function DocumentDetailModal({

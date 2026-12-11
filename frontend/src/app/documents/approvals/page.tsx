@@ -5,6 +5,7 @@ import { Check, FileSignature, Link2, Plus, RotateCcw } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { DocumentDetailModal } from "@/components/DocumentDetailModal";
 import { apiFetch, ApiError } from "@/lib/api";
+import { signWithNcaLayer } from "@/lib/ncalayer";
 import { useAuth } from "@/lib/auth-context";
 import { DOC_STATUS_LABELS, DOC_TYPE_LABELS, labelOf } from "@/lib/labels";
 
@@ -31,39 +32,6 @@ interface CounterpartyOption {
   bin_iin: string;
 }
 
-async function signWithNcaLayer(base64Data: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket("wss://127.0.0.1:13579/");
-    ws.onopen = () => {
-      ws.send(
-        JSON.stringify({
-          module: "kz.gov.pki.knca.commonUtils",
-          method: "createCMSSignatureFromBase64",
-          args: ["PKCS12", "SIGNATURE", base64Data, true],
-        })
-      );
-    };
-    ws.onmessage = (event) => {
-      try {
-        const res = JSON.parse(event.data);
-        if (res.code === "200" && res.responseObject) {
-          ws.close();
-          resolve(res.responseObject);
-        } else if (res.code && res.code !== "200") {
-          ws.close();
-          reject(new Error(res.message || `NCALayer error ${res.code}`));
-        }
-      } catch (e) {
-        ws.close();
-        reject(e);
-      }
-    };
-    ws.onerror = () => {
-      reject(new Error("Не удалось подключиться к локальному NCALayer (127.0.0.1:13579)"));
-    };
-  });
-}
-
 export default function DocumentsApprovalsPage() {
   const { t, hasPermission } = useAuth();
   const [docs, setDocs] = useState<DocItem[]>([]);
@@ -88,11 +56,11 @@ export default function DocumentsApprovalsPage() {
       setDocs(docsRes.items);
       setTemplates(tplRes);
       setCounterparties(cpRes.items);
-      if (!templateId && tplRes.length > 0) setTemplateId(tplRes[0].id);
+      if (tplRes.length > 0) setTemplateId((prev) => prev || tplRes[0].id);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Ошибка загрузки документов");
     }
-  }, [templateId]);
+  }, []);
 
   useEffect(() => {
     load();

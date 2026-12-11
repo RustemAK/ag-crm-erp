@@ -98,6 +98,7 @@ def test_c3_production_config_validation() -> None:
         REDIS_URL="redis://:p@redis:6379/0",
         MINIO_ENDPOINT="http://minio:9000",
         MINIO_ROOT_PASSWORD="StrongPassword123",
+        OPENROUTER_API_KEY="sk-or-prod-test-key",
     )
     good.validate_production_security()
 

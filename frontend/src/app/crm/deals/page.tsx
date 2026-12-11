@@ -53,11 +53,11 @@ export default function DealsKanbanPage() {
       ]);
       setDeals(dealsRes);
       setCounterparties(cpRes.items);
-      if (!cpId && cpRes.items.length > 0) setCpId(cpRes.items[0].id);
+      if (cpRes.items.length > 0) setCpId((prev) => prev || cpRes.items[0].id);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Ошибка загрузки сделок");
     }
-  }, [cpId]);
+  }, []);
 
   useEffect(() => {
     load();

@@ -101,6 +101,15 @@ async def create_task(
     db: AsyncSession = Depends(get_db),
     actor: User = Depends(require_permissions("tasks.write")),
 ) -> TaskOut:
+    if (
+        body.assignee_id is not None
+        and body.assignee_id != actor.id
+        and "tasks.manage_all" not in actor.get_permission_codes()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only users with tasks.manage_all can assign tasks to other users",
+        )
     task = Task(
         title=body.title,
         description=body.description,
@@ -151,7 +160,18 @@ async def update_task(
     if task is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
     _ensure_task_access(task, actor)
-    for k, v in body.model_dump(exclude_unset=True).items():
+    updates = body.model_dump(exclude_unset=True)
+    if (
+        "assignee_id" in updates
+        and updates["assignee_id"] != task.assignee_id
+        and updates["assignee_id"] != actor.id
+        and "tasks.manage_all" not in actor.get_permission_codes()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only users with tasks.manage_all can reassign tasks to other users",
+        )
+    for k, v in updates.items():
         setattr(task, k, v)
     if body.status == "DONE" and task.completed_at is None:
         task.completed_at = datetime.now(UTC)

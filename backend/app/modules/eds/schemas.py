@@ -20,7 +20,7 @@ class NcaLayerVerifyRequest(BaseModel):
 
 class ExternalSignLinkRequest(BaseModel):
     signer_type: Literal["COUNTERPARTY", "FIELD_EMPLOYEE"] = "COUNTERPARTY"
-    expected_bin_iin: str = Field(min_length=12, max_length=12)
+    expected_bin_iin: str = Field(min_length=12, max_length=12, pattern=r"^\d{12}$")
     signer_name_hint: str | None = Field(default=None, max_length=255)
     pin_code: str | None = Field(default=None, min_length=4, max_length=8)
     ttl_hours: int | None = Field(default=None, ge=1, le=168)

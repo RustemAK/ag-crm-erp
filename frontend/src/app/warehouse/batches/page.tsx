@@ -51,11 +51,11 @@ export default function WarehouseBatchesPage() {
       ]);
       setNoms(n);
       setBatches(b);
-      if (!nomId && n.length > 0) setNomId(n[0].id);
+      if (n.length > 0) setNomId((prev) => prev || n[0].id);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Ошибка загрузки склада");
     }
-  }, [nomId]);
+  }, []);
 
   useEffect(() => {
     load();

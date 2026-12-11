@@ -397,12 +397,17 @@ class _PlatypusHtmlBuilder(HTMLParser):
             self._buf.append(escaped + " ")
 
 
+def _safe_weasyprint_url_fetcher(url: str, *args: object, **kwargs: object) -> dict[str, object]:
+    """Block all external network and local filesystem access during WeasyPrint HTML->PDF rendering."""
+    raise ValueError(f"External or local resource loading is disabled in PDF rendering: {url}")
+
+
 def html_to_pdf_bytes(html_content: str) -> bytes:
     """Render HTML to vector A4 PDF via WeasyPrint when available, or ReportLab Platypus."""
     try:
         from weasyprint import HTML  # type: ignore
 
-        return HTML(string=html_content).write_pdf()
+        return HTML(string=html_content, url_fetcher=_safe_weasyprint_url_fetcher).write_pdf()
     except Exception:
         reg_font, bold_font = _ensure_unicode_fonts()
         builder = _PlatypusHtmlBuilder(reg_font, bold_font)

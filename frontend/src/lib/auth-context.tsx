@@ -1,7 +1,7 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { apiFetch, setAccessToken, setUnauthorizedHandler, tryRefreshToken } from "./api";
+import { apiFetch, isPublicRoute, setAccessToken, setUnauthorizedHandler, tryRefreshToken } from "./api";
 import { Dictionary, Lang, dictionaries } from "./i18n";
 
 export interface AuthUser {
@@ -56,7 +56,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = lang;
+    }
+  }, [lang]);
+
+  useEffect(() => {
     let mounted = true;
+    if (typeof window !== "undefined" && isPublicRoute(window.location.pathname)) {
+      setLoading(false);
+      return () => {
+        mounted = false;
+      };
+    }
     (async () => {
       try {
         const ok = await tryRefreshToken();

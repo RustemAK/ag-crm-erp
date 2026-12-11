@@ -7,6 +7,8 @@ from app.core import models_registry  # noqa: F401
 from app.core.config import settings
 from app.core.database import Base, engine
 from app.core.seed import run_seed
+from app.modules.ai.router import router as ai_router
+from app.modules.ai.service import close_openrouter_client
 from app.modules.audit.router import router as audit_router
 from app.modules.auth.router import auth_router, users_router
 from app.modules.billing.router import router as billing_router
@@ -30,6 +32,7 @@ async def lifespan(app: FastAPI):
             await conn.run_sync(Base.metadata.create_all)
         await run_seed()
     yield
+    await close_openrouter_client()
     await engine.dispose()
 
 
@@ -73,3 +76,4 @@ app.include_router(dashboard_router, prefix="/api/v1")
 app.include_router(warehouse_router, prefix="/api/v1")
 app.include_router(hr_router, prefix="/api/v1")
 app.include_router(sync_1c_router, prefix="/api/v1")
+app.include_router(ai_router, prefix="/api/v1")

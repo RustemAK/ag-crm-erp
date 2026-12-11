@@ -96,18 +96,36 @@ export default function PublicSignPage() {
 
   useEffect(() => {
     if (!data || data.pin_required || signed) return;
-    const timer = setInterval(async () => {
-      const res = await fetch(`${API_BASE}/public/sign/${token}/status`);
-      if (!res.ok) return;
-      const st = await res.json();
-      if (st.signed) {
-        setSigned(true);
-        setVerifyHash(st.verify_hash);
-      } else if (st.error) {
-        setError(st.error);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const poll = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/public/sign/${token}/status`);
+        if (!cancelled && res.ok) {
+          const st = await res.json();
+          if (st.signed) {
+            setSigned(true);
+            setVerifyHash(st.verify_hash);
+            return;
+          }
+          if (st.error) {
+            setError(st.error);
+          }
+        }
+      } catch {
+        // transient network error; retry on next tick
       }
-    }, 3000);
-    return () => clearInterval(timer);
+      if (!cancelled) {
+        timer = setTimeout(poll, 3000);
+      }
+    };
+
+    timer = setTimeout(poll, 3000);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   }, [data, signed, token]);
 
   return (
@@ -192,7 +210,8 @@ export default function PublicSignPage() {
                 />
               )}
 
-              {data.qr_payload_url && (
+              {data.qr_payload_url &&
+                /^(https:|egovmobile:|mgovsign:)/i.test(data.qr_payload_url.trim()) && (
                 <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 flex flex-col sm:flex-row items-center justify-between gap-4">
                   <div className="space-y-2">
                     <div className="text-sm font-semibold text-slate-900 flex items-center gap-2">
@@ -203,9 +222,9 @@ export default function PublicSignPage() {
                       Отсканируйте QR-код камерой телефона или откройте ссылку в приложении eGov Mobile.
                     </p>
                     <a
-                      href={data.qr_payload_url}
+                      href={data.qr_payload_url.trim()}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
                       className="inline-block rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 text-sm font-medium"
                     >
                       Открыть eGov Mobile

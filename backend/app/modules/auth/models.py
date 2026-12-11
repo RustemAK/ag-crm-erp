@@ -2,6 +2,7 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     ForeignKey,
@@ -83,7 +84,7 @@ class User(Base):
     full_name: Mapped[str] = mapped_column(String(255), nullable=False)
     iin: Mapped[str | None] = mapped_column(String(12))
     phone: Mapped[str | None] = mapped_column(String(32))
-    telegram_chat_id: Mapped[int | None] = mapped_column()
+    telegram_chat_id: Mapped[int | None] = mapped_column(BigInteger)
     telegram_username: Mapped[str | None] = mapped_column(String(100))
     preferred_lang: Mapped[str] = mapped_column(String(5), default="ru", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)

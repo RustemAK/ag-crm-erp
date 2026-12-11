@@ -2,17 +2,24 @@ import asyncio
 import logging
 from datetime import date, timedelta
 
-from aiogram import Bot, Dispatcher
-from aiogram.filters import CommandStart
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command, CommandStart
 from aiogram.types import Message
 from sqlalchemy import select
-from taskiq import TaskiqScheduler
+from taskiq import InMemoryBroker, TaskiqScheduler
 from taskiq.schedule_sources import LabelScheduleSource
 from taskiq_redis import ListQueueBroker
 
 from app.core import models_registry  # noqa: F401
 from app.core.config import settings
 from app.core.database import async_session_factory
+from app.modules.ai.service import (
+    AI_PAUSE_TTL_SECONDS,
+    is_ai_paused,
+    pause_ai_session,
+    process_ai_message,
+    reset_chat_history,
+)
 from app.modules.auth.models import User
 from app.modules.documents.models import Document
 from app.modules.hr.models import EmployeeMedicalRecord
@@ -21,7 +28,11 @@ from app.modules.warehouse.models import WarehouseBatch
 
 logger = logging.getLogger(__name__)
 
-broker = ListQueueBroker(url=settings.REDIS_URL)
+broker = (
+    ListQueueBroker(url=settings.REDIS_URL)
+    if settings.REDIS_URL.startswith(("redis://", "rediss://", "unix://"))
+    else InMemoryBroker()
+)
 scheduler = TaskiqScheduler(broker=broker, sources=[LabelScheduleSource(broker)])
 
 
@@ -96,20 +107,22 @@ async def run_daily_expiry_alerts() -> dict[str, int]:
     return {"alerts_sent": alerts_sent}
 
 
-async def run_telegram_polling() -> None:
-    """Optional standalone Telegram polling entrypoint when webhooks are not used."""
-    if not settings.TELEGRAM_BOT_TOKEN or settings.TELEGRAM_BOT_TOKEN.startswith("CHANGE_ME"):
-        logger.warning("TELEGRAM_BOT_TOKEN is not configured; Telegram polling skipped.")
-        return
-
-    bot = Bot(token=settings.TELEGRAM_BOT_TOKEN)
+def build_telegram_dispatcher() -> Dispatcher:
+    """Create aiogram Dispatcher with CRM account binding and AI lead intake handlers."""
     dp = Dispatcher()
 
     @dp.message(CommandStart())
     async def handle_start(message: Message) -> None:
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) < 2:
-            await message.answer("Отправьте ссылку привязки из настроек CRM (/start <код>).")
+            await message.answer(
+                "Здравствуйте! Я виртуальный консультант ТОО «AG DISINFECTION SERVICES».\n"
+                "Опишите задачу по дезинфекции, дезинсекции или дератизации — я оформлю заявку.\n\n"
+                "Сәлеметсіз бе! Залалсыздандыру, дезинсекция немесе дератизация бойынша "
+                "өтініміңізді жазыңыз — мен менеджерге тіркеймін.\n\n"
+                "Команды: /reset (новый диалог), /manager (связь с менеджером).\n"
+                "Для привязки аккаунта сотрудника используйте /start <код>."
+            )
             return
         code = parts[1].strip()
         async with async_session_factory() as db:
@@ -124,7 +137,67 @@ async def run_telegram_polling() -> None:
         else:
             await message.answer("Код привязки недействителен или истек.")
 
-    await dp.start_polling(bot)
+    @dp.message(Command("reset"))
+    async def handle_reset(message: Message) -> None:
+        session_id = f"tg:{message.chat.id}"
+        await reset_chat_history(session_id)
+        await message.answer(
+            "Диалог сброшен, можете начать новую заявку.\n"
+            "Диалог тазартылды, жаңа өтінімді жаза аласыз."
+        )
+
+    @dp.message(Command("manager"))
+    async def handle_manager(message: Message) -> None:
+        session_id = f"tg:{message.chat.id}"
+        await pause_ai_session(session_id, ttl_seconds=AI_PAUSE_TTL_SECONDS)
+        await message.answer(
+            "AI-ассистент поставлен на паузу на 2 часа. Ожидайте ответа менеджера.\n"
+            "AI-көмекші 2 сағатқа тоқтатылды. Менеджердің жауабын күтіңіз."
+        )
+
+    @dp.message(F.text)
+    async def handle_ai_text(message: Message) -> None:
+        if getattr(message.chat, "type", "private") != "private":
+            return
+        text = (message.text or "").strip()
+        if not text or text.startswith("/"):
+            return
+        if len(text) > 4000:
+            await message.answer("Сообщение слишком длинное (максимум 4000 символов).")
+            return
+        session_id = f"tg:{message.chat.id}"
+        if not settings.AI_ENABLED or await is_ai_paused(session_id):
+            return
+        try:
+            async with async_session_factory() as db:
+                resp = await process_ai_message(
+                    db,
+                    session_id=session_id,
+                    user_message=text,
+                )
+            if resp.reply:
+                await message.answer(resp.reply)
+        except Exception as exc:
+            logger.exception("Telegram polling AI error: %s", exc)
+            await message.answer(
+                "Сервис временно недоступен. Попробуйте позже или напишите /manager."
+            )
+
+    return dp
+
+
+async def run_telegram_polling() -> None:
+    """Optional standalone Telegram polling entrypoint when webhooks are not used."""
+    if not settings.TELEGRAM_BOT_TOKEN or settings.TELEGRAM_BOT_TOKEN.startswith("CHANGE_ME"):
+        logger.warning("TELEGRAM_BOT_TOKEN is not configured; Telegram polling skipped.")
+        return
+
+    bot = Bot(token=settings.TELEGRAM_BOT_TOKEN)
+    dp = build_telegram_dispatcher()
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
 
 
 if __name__ == "__main__":

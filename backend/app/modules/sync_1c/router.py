@@ -5,13 +5,13 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.modules.auth.deps import get_current_user, require_permissions
+from app.modules.auth.deps import require_permissions
 from app.modules.auth.models import User
 from app.modules.billing.models import Invoice, Payment
 from app.modules.crm.models import Counterparty
@@ -63,7 +63,7 @@ class OneCPaymentItem(BaseModel):
     ref_key: str
     invoice_number: str
     payment_date: date
-    amount_kzt: Decimal
+    amount_kzt: Decimal = Field(gt=0)
     reference_number: str | None = None
 
 
@@ -100,11 +100,19 @@ class SyncLogOut(BaseModel):
     error_details: list[Any]
 
 
+MAX_1C_BATCH_SIZE = 500
+
+
 @router.post("/counterparties/sync", response_model=SyncResultOut, dependencies=[Depends(verify_1c_access)])
 async def sync_counterparties_from_1c(
     items: list[OneCCounterpartyItem],
     db: AsyncSession = Depends(get_db),
 ) -> SyncResultOut:
+    if len(items) > MAX_1C_BATCH_SIZE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Batch size exceeds maximum of {MAX_1C_BATCH_SIZE} items",
+        )
     log = SyncLog(direction="1C_TO_CRM", entity_type="counterparty", records_total=len(items), status="RUNNING")
     db.add(log)
     await db.flush()
@@ -193,6 +201,11 @@ async def sync_payments_from_1c(
     items: list[OneCPaymentItem],
     db: AsyncSession = Depends(get_db),
 ) -> SyncResultOut:
+    if len(items) > MAX_1C_BATCH_SIZE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Batch size exceeds maximum of {MAX_1C_BATCH_SIZE} items",
+        )
     log = SyncLog(direction="1C_TO_CRM", entity_type="payment", records_total=len(items), status="RUNNING")
     db.add(log)
     await db.flush()
@@ -217,11 +230,16 @@ async def sync_payments_from_1c(
 
                 inv = (
                     await db.execute(
-                        select(Invoice).where(Invoice.invoice_number == item.invoice_number)
+                        select(Invoice)
+                        .where(Invoice.invoice_number == item.invoice_number)
+                        .with_for_update()
                     )
                 ).scalar_one_or_none()
                 if inv is None:
                     errors.append({"ref_key": item.ref_key, "error": f"Invoice {item.invoice_number} not found"})
+                    continue
+                if inv.payment_status == "CANCELLED":
+                    errors.append({"ref_key": item.ref_key, "error": f"Invoice {item.invoice_number} is CANCELLED"})
                     continue
 
                 pay = Payment(

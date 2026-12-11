@@ -4,6 +4,7 @@ import os
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import async_session_factory
 from app.core.rbac import PERMISSIONS, ROLE_PERMISSIONS_MAP, ROLES
 from app.core.security import hash_password
@@ -60,7 +61,7 @@ async def seed_rbac(db: AsyncSession) -> dict[str, Role]:
 
 async def seed_initial_admin(db: AsyncSession, roles_by_code: dict[str, Role]) -> User:
     admin_email = os.getenv("SEED_ADMIN_EMAIL", "admin@ag-disinfection.kz")
-    admin_password = os.getenv("SEED_ADMIN_PASSWORD", "Admin12345!")
+    admin_password = os.getenv("SEED_ADMIN_PASSWORD", "")
     admin_name = os.getenv("SEED_ADMIN_NAME", "Системный Администратор")
 
     res = await db.execute(
@@ -68,9 +69,16 @@ async def seed_initial_admin(db: AsyncSession, roles_by_code: dict[str, Role]) -
     )
     user = res.scalar_one_or_none()
     if not user:
+        if settings.is_production and (
+            not admin_password or admin_password == "Admin12345!" or "CHANGE_ME" in admin_password
+        ):
+            raise RuntimeError(
+                "SEED_ADMIN_PASSWORD must be set to a strong non-default value in production"
+            )
+        effective_password = admin_password or "Admin12345!"
         user = User(
             email=admin_email,
-            password_hash=hash_password(admin_password),
+            password_hash=hash_password(effective_password),
             full_name=admin_name,
             preferred_lang="ru",
             is_active=True,

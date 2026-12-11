@@ -75,11 +75,11 @@ export default function ObjectsPage() {
       setObjects(objs);
       setCounterparties(cps.items);
       setBrigades(brigs);
-      if (!cpId && cps.items.length > 0) setCpId(cps.items[0].id);
+      if (cps.items.length > 0) setCpId((prev) => prev || cps.items[0].id);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Ошибка загрузки объектов");
     }
-  }, [cpId]);
+  }, []);
 
   function openObject(obj: TreatmentObject) {
     setSelected(obj);

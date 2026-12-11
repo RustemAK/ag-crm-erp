@@ -63,7 +63,12 @@ async def _deduct_fefo(
         WarehouseBatch.nomenclature_id == nomenclature_id,
         WarehouseBatch.current_qty_base > 0,
     )
-    if movement_type != "WRITE_OFF_EXPIRED":
+    if movement_type == "WRITE_OFF_EXPIRED":
+        stmt = stmt.where(
+            WarehouseBatch.expiry_date.is_not(None),
+            WarehouseBatch.expiry_date < date.today(),
+        )
+    else:
         stmt = stmt.where(
             WarehouseBatch.expiry_date.is_(None) | (WarehouseBatch.expiry_date >= date.today())
         )
@@ -102,30 +107,42 @@ async def _deduct_fefo(
         db.add(mv)
         movements.append(mv)
 
-    # Auto-trigger purchase request if below min_stock_base
+    # Auto-trigger purchase request if below min_stock_base (skip if an open request already exists)
     nom = (
         await db.execute(select(Nomenclature).where(Nomenclature.id == nomenclature_id))
     ).scalar_one()
     new_total = available - qty_base
-    if nom.min_stock_base > 0 and new_total < nom.min_stock_base:
-        pr_number = await next_sequence_number(db, scope="purchase_request", prefix="PR")
-        pr = PurchaseRequest(
-            request_number=pr_number,
-            status="ON_APPROVAL",
-            total_budget_kzt=Decimal("0"),
-            trigger_type="AUTO_MIN_STOCK",
-            justification=f"Автосигнал: остаток {nom.name} ({new_total} {nom.base_unit}) ниже минимума ({nom.min_stock_base})",
-            created_by=actor.id,
-        )
-        db.add(pr)
-        await db.flush()
-        db.add(
-            PurchaseRequestItem(
-                purchase_request_id=pr.id,
-                nomenclature_id=nom.id,
-                qty_base=max(nom.min_stock_base * 2 - new_total, nom.pack_to_base_ratio),
+    if movement_type != "WRITE_OFF_EXPIRED" and nom.min_stock_base > 0 and new_total < nom.min_stock_base:
+        existing_open_pr = (
+            await db.execute(
+                select(PurchaseRequest.id)
+                .join(PurchaseRequestItem, PurchaseRequestItem.purchase_request_id == PurchaseRequest.id)
+                .where(
+                    PurchaseRequestItem.nomenclature_id == nom.id,
+                    PurchaseRequest.status.in_(["DRAFT", "ON_APPROVAL"]),
+                )
+                .limit(1)
             )
-        )
+        ).scalar_one_or_none()
+        if existing_open_pr is None:
+            pr_number = await next_sequence_number(db, scope="purchase_request", prefix="PR")
+            pr = PurchaseRequest(
+                request_number=pr_number,
+                status="ON_APPROVAL",
+                total_budget_kzt=Decimal("0"),
+                trigger_type="AUTO_MIN_STOCK",
+                justification=f"Автосигнал: остаток {nom.name} ({new_total} {nom.base_unit}) ниже минимума ({nom.min_stock_base})",
+                created_by=actor.id,
+            )
+            db.add(pr)
+            await db.flush()
+            db.add(
+                PurchaseRequestItem(
+                    purchase_request_id=pr.id,
+                    nomenclature_id=nom.id,
+                    qty_base=max(nom.min_stock_base * 2 - new_total, nom.pack_to_base_ratio),
+                )
+            )
 
     await db.flush()
     return movements
@@ -362,10 +379,13 @@ async def create_purchase_request(
 @router.post("/purchase-requests/{pr_id}/approve", response_model=PurchaseRequestOut)
 async def approve_purchase_request(
     pr_id: UUID,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     actor: User = Depends(require_permissions("warehouse.purchase.approve")),
 ) -> PurchaseRequestOut:
-    res = await db.execute(select(PurchaseRequest).where(PurchaseRequest.id == pr_id))
+    res = await db.execute(
+        select(PurchaseRequest).where(PurchaseRequest.id == pr_id).with_for_update()
+    )
     pr = res.scalar_one_or_none()
     if pr is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Purchase request not found")
@@ -377,6 +397,15 @@ async def approve_purchase_request(
     pr.status = "APPROVED"
     pr.approved_by = actor.id
     pr.approved_at = datetime.now(UTC)
+    await record_audit(
+        db,
+        action="PURCHASE_REQUEST_APPROVED",
+        entity_type="purchase_request",
+        entity_id=pr.id,
+        user_id=actor.id,
+        request=request,
+        details={"request_number": pr.request_number},
+    )
     await db.commit()
     res2 = await db.execute(select(PurchaseRequest).where(PurchaseRequest.id == pr_id))
     return PurchaseRequestOut.model_validate(res2.scalar_one())
